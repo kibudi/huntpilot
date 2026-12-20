@@ -9,8 +9,11 @@ services:
     environment:
       MONGODB_URI: ${MONGODB_URI:?set MONGODB_URI in .env}
       MONGODB_DB: ${MONGODB_DB:-huntpilot}
+      HUNTPILOT_AGENT_API_KEY: ${HUNTPILOT_AGENT_API_KEY:-}
+    # Bound to 127.0.0.1 so the API is reachable from this machine only. Tailscale Serve, which
+    # runs on this machine, is the one way in from other devices.
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     healthcheck:
       test:
         [
@@ -27,7 +30,7 @@ services:
   web:
     build: ./web
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
     # nginx proxies /api to the api service, so it must be answering before the browser can load
     # anything useful.
     depends_on:
