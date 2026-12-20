@@ -143,6 +143,83 @@ One real board, two profiles: Cato Networks lists 121 roles. A junior Python pro
 them today; a senior data profile keeps three — Agentic AI Engineer, Data Scientist, Field AI
 Engineer.
 
+## Agent access
+
+An external agent can check for duplicates, record applications and update statuses through
+`/api/agent`. It is a separate router: the dashboard routes stay open on this machine with no key,
+and every `/api/agent` route needs one.
+
+There are two ways in, and they write to the same data. The MCP server in `mcp/` is the path for
+Claude Code; the `/api/agent` HTTP router is the path for an external agent. Duplicate protection by
+URL, a unique index in MongoDB, is what keeps the two consistent: whichever writes a link second
+gets a conflict instead of a second record.
+
+| Method | Path | Does |
+|---|---|---|
+| GET | `/api/agent/applications?status=&search=` | List; search matches company, role or URL, any case |
+| GET | `/api/agent/applications/check?url=` | `{"exists", "application"}`; a blank URL is never a duplicate |
+| POST | `/api/agent/applications` | Create; 409 returns the existing record under `detail.existing` |
+| PATCH | `/api/agent/applications/{id}` | Update fields; bad status is 422, URL clash is 409 with the existing record |
+| GET | `/api/agent/profile`, `/api/agent/postings` | Read only |
+
+**1. Generate a key** and put it in the repo-root `.env`, next to `MONGODB_URI`:
+
+```sh
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+```
+HUNTPILOT_AGENT_API_KEY=<the generated key>
+```
+
+While it is unset, every agent route answers 503. A missing or wrong key is 401. Keys are compared
+in constant time and are never logged or returned.
+
+**2. Run the API on localhost only.** Compose publishes it as `127.0.0.1:8000`, so nothing outside
+this machine can reach it directly:
+
+```sh
+docker compose up -d --build
+```
+
+Without Docker: `cd api && uv run uvicorn app.main:app --host 127.0.0.1 --port 8000`.
+
+**3. Expose only the agent routes on your tailnet** with [Tailscale Serve](https://tailscale.com/kb/1312/serve),
+which serves HTTPS at your MagicDNS name to devices on your tailnet only. HTTPS certificates must be
+enabled for the tailnet in the Tailscale admin console.
+
+```sh
+tailscale serve --bg --set-path /api/agent http://127.0.0.1:8000/api/agent
+tailscale serve status
+```
+
+The agent's base URL is then `https://<machine>.<tailnet>.ts.net/api/agent`. Check that only the
+agent routes are served: `/api/agent/applications` should answer 401 without a key, and
+`/api/applications` should not reach huntpilot at all. Undo with `tailscale serve reset`.
+
+The agent has to run on a device in your tailnet. Serve is private by design; a hosted agent outside
+the tailnet cannot reach it, and Tailscale Funnel, which would make it public, is not part of this
+setup.
+
+**Examples**, with a placeholder key:
+
+```sh
+BASE=https://<machine>.<tailnet>.ts.net/api/agent
+KEY=replace-with-your-key
+
+curl -s -G "$BASE/applications/check" -H "X-API-Key: $KEY"   --data-urlencode "url=https://example.com/jobs/1"
+
+curl -s -X POST "$BASE/applications" -H "X-API-Key: $KEY" -H "Content-Type: application/json"   -d '{"company":"Acme","role":"Backend Engineer","location":"Tel Aviv","source":"Agent",
+       "url":"https://example.com/jobs/1","status":"applied","applied_date":"2026-12-20"}'
+
+curl -s -X PATCH "$BASE/applications/<id>" -H "X-API-Key: $KEY"   -H "Content-Type: application/json" -d '{"status":"interview","notes":"Call on Monday"}'
+```
+
+> [!WARNING]
+> Never expose the app or MongoDB directly to the internet: no router port forwarding, no public
+> bind, no Funnel. The dashboard routes have no authentication at all. Never commit the key: it
+> belongs in `.env`, which is gitignored, and if it leaks, generate a new one and restart the API.
+
 ## Architecture
 
 ![huntpilot architecture: a React dashboard calls the FastAPI service, which owns MongoDB; a Celery worker scheduled by Beat through Redis reads three public job board APIs and writes to the same database.](docs/assets/architecture.svg)
@@ -155,6 +232,8 @@ in both development and production.
 
 ```
 api/app/     config.py  db.py  models.py  schemas.py  main.py
+             applications.py — application reads and writes shared by both routers
+             agent.py      — the key-protected /api/agent router
              boards.py     — fetching, normalising and reconciling company boards
              relevance.py  — which postings are worth storing at all
              stack.py      — scoring a description against a known stack
@@ -187,7 +266,7 @@ Vite proxies `/api` to port 8000, so the browser sees one origin either way.
 
 ```sh
 cd api
-uv run pytest                 # 172 tests; most need a live MongoDB
+uv run pytest                 # 219 tests; most need a live MongoDB
 uv run mypy app tests         # strict
 uv run ruff check app tests
 uv run python -m app.sweep    # one sweep now, printed as JSON

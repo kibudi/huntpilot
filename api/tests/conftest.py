@@ -23,6 +23,23 @@ from app.profile import Profile
 
 TEST_DB = "huntpilot_test"
 
+
+def require_test_database(name: str) -> None:
+    """Refuses to go on unless the database name says it is a test database.
+
+    The ``db`` fixture drops every collection in the database it is given, against the same cluster
+    the real data lives on. A typo or a refactor that pointed it at ``huntpilot`` would wipe every
+    tracked application, so the name is checked before anything connects, not trusted.
+
+    Raises:
+        pytest.UsageError: If ``test`` does not appear in the name, which stops the whole run.
+    """
+    if "test" not in name.lower():
+        raise pytest.UsageError(f"Refusing to run: database {name!r} is not a test database")
+
+
+require_test_database(TEST_DB)
+
 PAYLOAD = {
     "company": "Gong",
     "role": "Backend Engineer",
@@ -111,6 +128,7 @@ async def db() -> AsyncIterator[AsyncMongoClient[dict[str, Any]]]:
     Collections are dropped rather than emptied, so an index left renamed or removed by a test is
     rebuilt from the models instead of persisting into the next one.
     """
+    require_test_database(TEST_DB)
     client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(
         settings.mongodb_uri, tz_aware=True
     )

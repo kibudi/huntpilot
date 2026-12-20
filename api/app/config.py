@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
@@ -38,6 +39,14 @@ class Settings(BaseSettings):
     Defaults to a local Redis on its standard port so that importing the worker, running the
     tests, or sweeping by hand never depends on this being set — nothing here connects until a
     task is actually queued. Compose overrides it with the service name.
+    """
+
+    huntpilot_agent_api_key: SecretStr | None = None
+    """The key an external agent must send in ``X-API-Key`` to use ``/api/agent``.
+
+    Optional so the dashboard, the worker and the tests run without it, and unset means the agent
+    routes refuse every request rather than falling open. ``SecretStr`` keeps the value out of any
+    repr or log line that prints the settings object.
     """
 
     profile_path: Path = DEFAULT_PROFILE_FILE

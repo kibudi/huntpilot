@@ -3,15 +3,16 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from http import HTTPStatus
 
 from beanie import PydanticObjectId
 from fastapi import FastAPI, HTTPException
 from fastapi.encoders import jsonable_encoder
 from pydantic import ValidationError as PydanticValidationError
-from pymongo.errors import DuplicateKeyError
 
+from app import applications as application_store
+from app.agent import router as agent_router
+from app.applications import ApplicationNotFound, DuplicateUrl
 from app.db import init_db
 from app.models import Application, Company, Posting, PostingStatus, SweepRun
 from app.profile import Profile, ProfileError, active_profile, store_profile
@@ -58,17 +59,8 @@ async def health() -> dict[str, str]:
 
 @app.get("/api/applications")
 async def list_applications() -> list[ApplicationRead]:
-    """Returns every tracked application, most recently updated first.
-
-    Documents are converted to the response schema explicitly rather than returned raw, so the
-    JSON and the OpenAPI description both describe the wire format instead of the stored one.
-
-    The sort key is given as a string rather than ``-Application.updated_at`` because the operator
-    form is not expressible in the type system: the attribute is annotated ``datetime``, which has
-    no unary minus.
-    """
-    documents = await Application.find_all().sort("-updated_at").to_list()
-    return [ApplicationRead.model_validate(document) for document in documents]
+    """Returns every tracked application, most recently updated first."""
+    return await application_store.list_applications()
 
 
 @app.get("/api/postings")
@@ -140,38 +132,18 @@ async def list_postings(status: PostingStatus | None = None) -> list[PostingRead
 
 @app.post("/api/applications", status_code=HTTPStatus.CREATED)
 async def create_application(payload: ApplicationCreate) -> ApplicationRead:
-    """Tracks a new application and returns it as stored.
-
-    The document is re-read before being returned rather than serialised from memory. BSON stores
-    milliseconds while Python holds microseconds, so the in-memory object does not match what a
-    later read will produce, and a client comparing the two would see them differ.
-
-    Both timestamps are set from one instant rather than left to their separate defaults, so a
-    never-modified document satisfies ``created_at == updated_at``. Two independent calls can fall
-    either side of a millisecond boundary and break that.
-
-    A posting link already tracked is a 409. The check is left to the unique index rather than a
-    lookup before the insert: a lookup and an insert are two operations, and two requests arriving
-    together both pass the lookup before either writes. Blank links are exempt, since a job from
-    an agency or an undisclosed employer has none.
+    """Tracks a new application and returns it as stored. See ``applications.create_application``.
 
     Raises:
         HTTPException: 409 if another application already has this url.
         HTTPException: 404 if the document cannot be read back, which should not occur.
     """
-    now = datetime.now(UTC)
     try:
-        document = await Application(
-            **payload.model_dump(), created_at=now, updated_at=now
-        ).insert()
-    except DuplicateKeyError as error:
-        raise HTTPException(
-            HTTPStatus.CONFLICT, "An application with this url is already tracked"
-        ) from error
-    stored = await Application.get(document.id)
-    if stored is None:
-        raise HTTPException(HTTPStatus.NOT_FOUND, "Application disappeared after creation")
-    return ApplicationRead.model_validate(stored)
+        return await application_store.create_application(payload)
+    except DuplicateUrl as error:
+        raise HTTPException(HTTPStatus.CONFLICT, str(error)) from error
+    except ApplicationNotFound as error:
+        raise HTTPException(HTTPStatus.NOT_FOUND, str(error)) from error
 
 
 @app.delete("/api/applications/{application_id}", status_code=HTTPStatus.NO_CONTENT)
@@ -202,41 +174,18 @@ async def delete_application(application_id: PydanticObjectId) -> None:
 async def update_application(
     application_id: PydanticObjectId, payload: ApplicationUpdate
 ) -> ApplicationRead:
-    """Applies changes to one application and returns it as stored.
-
-    Only fields present in the request body are written, so omitting a field leaves it alone.
-    ``updated_at`` is bumped here because MongoDB has no on-update mechanism and Beanie does not
-    supply one; a write that skipped this would leave the sort order and the bot's staleness
-    checks wrong.
-
-    An empty body is accepted and changes nothing, including ``updated_at`` — nothing was
-    modified, so claiming otherwise would be a lie the dashboard sorts on.
-
-    Moving ``url`` onto a link another application already holds is a 409, for the same reason the
-    create endpoint refuses one: it would turn two records into duplicates through the back door.
+    """Applies changes to one application and returns it. See ``applications.update_application``.
 
     Raises:
         HTTPException: 404 if no application has this identifier.
         HTTPException: 409 if the new url is already tracked by another application.
     """
-    changes = payload.model_dump(exclude_unset=True)
-    document = await Application.get(application_id)
-    if document is None:
-        raise HTTPException(HTTPStatus.NOT_FOUND, "Application not found")
-
-    if changes:
-        try:
-            await document.set({**changes, "updated_at": datetime.now(UTC)})
-        except DuplicateKeyError as error:
-            raise HTTPException(
-                HTTPStatus.CONFLICT, "An application with this url is already tracked"
-            ) from error
-        refreshed = await Application.get(application_id)
-        if refreshed is None:
-            raise HTTPException(HTTPStatus.NOT_FOUND, "Application disappeared during update")
-        document = refreshed
-
-    return ApplicationRead.model_validate(document)
+    try:
+        return await application_store.update_application(application_id, payload)
+    except ApplicationNotFound as error:
+        raise HTTPException(HTTPStatus.NOT_FOUND, str(error)) from error
+    except DuplicateUrl as error:
+        raise HTTPException(HTTPStatus.CONFLICT, str(error)) from error
 
 
 def _as_body(profile: Profile) -> ProfileBody:
@@ -377,3 +326,14 @@ async def list_sweeps() -> list[SweepRunRead]:
     """
     runs = await SweepRun.find_all().sort("-started_at").to_list()
     return [SweepRunRead.model_validate(run) for run in runs]
+
+
+agent_router.add_api_route("/profile", read_profile, methods=["GET"])
+agent_router.add_api_route("/postings", list_postings, methods=["GET"])
+app.include_router(agent_router)
+"""The agent router is mounted last so it can borrow the profile and postings handlers above.
+
+Registering the existing functions as read-only routes reuses their exact code path, including the
+422 on an invalid stored profile, rather than duplicating the queries. The router's API key check
+applies to them because it is a dependency of the router, not of the individual functions.
+"""
